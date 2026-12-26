@@ -1,5 +1,7 @@
 const crypto = require('crypto');
 const http = require('http');
+const { createApp } = require('./backend/src/server');
+const RateLimiter = require('./backend/src/rateLimiter');
 
 function bufferToBase64(buf) {
   return buf.toString('base64')
@@ -44,15 +46,21 @@ function decrypt(ciphertextB64, ivB64, keyB64) {
   return dec;
 }
 
-const TEST_PORT = process.env.PORT || 3000;
+// By default this script starts its own isolated server on an ephemeral port.
+// Set PORT to target an already running local server instead.
+const externalPort = process.env.PORT ? Number(process.env.PORT) : null;
+let targetHost = externalPort ? 'localhost' : '127.0.0.1';
+let targetPort = externalPort || 0;
+let internalApp = null;
+let internalServer = null;
 
-function makeRequest(method, path, data = null) {
+function makeRequest(method, reqPath, data = null) {
   return new Promise((resolve, reject) => {
     const postData = data ? JSON.stringify(data) : null;
     const req = http.request({
-      hostname: 'localhost',
-      port: TEST_PORT,
-      path: path,
+      hostname: targetHost,
+      port: targetPort,
+      path: reqPath,
       method: method,
       headers: {
         ...(postData ? {
@@ -66,7 +74,7 @@ function makeRequest(method, path, data = null) {
       res.on('end', () => {
         try {
           resolve({ status: res.statusCode, body: JSON.parse(body) });
-        } catch(e) {
+        } catch (e) {
           resolve({ status: res.statusCode, raw: body });
         }
       });
@@ -80,58 +88,80 @@ function makeRequest(method, path, data = null) {
 async function runVerification() {
   console.log("🧪 Starting Automated Verification of Hardened ZeroTrace-Vault...");
 
-  const originalPlaintext = "Production_Credentials_2026_@Hardened";
-  console.log(`\n1. Plaintext to encrypt: "${originalPlaintext}"`);
-
-  // Client encrypts
-  const { ciphertext, iv, key } = encrypt(originalPlaintext);
-  console.log("2. Encrypted payload generated.");
-  console.log(`   Ciphertext: ${ciphertext.substring(0, 20)}...`);
-  console.log(`   Isolated Key: ${key.substring(0, 10)}... (Client-only)`);
-
-  // Alice posts ciphertext
-  const createRes = await makeRequest('POST', '/api/v1/secret/create', { ciphertext, iv });
-  if (createRes.status !== 201 || !createRes.body.data.id) {
-    throw new Error("Failed to store secret: " + JSON.stringify(createRes));
-  }
-  const secretId = createRes.body.data.id;
-  console.log(`3. Server accepted payload. Assigned Secret ID: ${secretId}`);
-
-  // Bob verifies metadata check (Pre-flight check without burning)
-  const metaRes = await makeRequest('GET', `/api/v1/secret/${secretId}/meta`);
-  if (metaRes.status !== 200 || !metaRes.body.data.exists) {
-    throw new Error("Meta check failed: " + JSON.stringify(metaRes));
-  }
-  console.log("4. Pre-flight check successful: Secret exists and was NOT burned by preview scan.");
-
-  // Bob reads and burns
-  const burnRes = await makeRequest('POST', `/api/v1/secret/${secretId}/burn`);
-  if (burnRes.status !== 200 || !burnRes.body.data.ciphertext) {
-    throw new Error("Burn request failed: " + JSON.stringify(burnRes));
-  }
-  console.log("5. Bob executed burn request. Payload retrieved from server.");
-
-  // Bob decrypts locally
-  const decryptedText = decrypt(burnRes.body.data.ciphertext, burnRes.body.data.iv, key);
-  console.log(`6. Bob decrypted secret locally: "${decryptedText}"`);
-  if (decryptedText !== originalPlaintext) {
-    throw new Error("Decrypted text does NOT match original!");
-  }
-  console.log("   ✅ MATCH CONFIRMED!");
-
-  // ATTACKER / SECOND ATTEMPT VERIFICATION:
-  console.log("\n7. Simulating 2nd read attempt (Burn-on-Read test)...");
-  const secondBurn = await makeRequest('POST', `/api/v1/secret/${secretId}/burn`);
-  if (secondBurn.status === 404) {
-    console.log("   ✅ SUCCESS: 2nd attempt returned 404. Payload has been completely destroyed!");
-  } else {
-    throw new Error("VULNERABILITY DETECTED: Secret was accessible after 1st read!");
+  if (!externalPort) {
+    internalApp = createApp({
+      trustProxy: false,
+      forceHttps: false,
+      rateLimiter: new RateLimiter(100, 60 * 1000)
+    });
+    internalServer = await new Promise((resolve) => {
+      const s = internalApp.listen(0, '127.0.0.1', () => resolve(s));
+    });
+    targetHost = '127.0.0.1';
+    targetPort = internalServer.address().port;
   }
 
-  console.log("\n🎉 ALL TESTS PASSED: Hardened Zero-Knowledge & Burn-on-Read verified!\n");
+  try {
+    const originalPlaintext = "Production_Credentials_2026_@Hardened";
+    console.log(`\n1. Plaintext to encrypt: "${originalPlaintext}"`);
+
+    // Client encrypts
+    const { ciphertext, iv, key } = encrypt(originalPlaintext);
+    console.log("2. Encrypted payload generated.");
+    console.log(`   Ciphertext: ${ciphertext.substring(0, 20)}...`);
+    console.log(`   Isolated Key: ${key.substring(0, 10)}... (Client-only)`);
+
+    // Alice posts ciphertext
+    const createRes = await makeRequest('POST', '/api/v1/secret/create', { ciphertext, iv });
+    if (createRes.status !== 201 || !createRes.body.data.id) {
+      throw new Error("Failed to store secret: " + JSON.stringify(createRes));
+    }
+    const secretId = createRes.body.data.id;
+    console.log(`3. Server accepted payload. Assigned Secret ID: ${secretId}`);
+
+    // Bob verifies metadata check (Pre-flight check without burning)
+    const metaRes = await makeRequest('GET', `/api/v1/secret/${secretId}/meta`);
+    if (metaRes.status !== 200 || !metaRes.body.data.exists) {
+      throw new Error("Meta check failed: " + JSON.stringify(metaRes));
+    }
+    console.log("4. Pre-flight check successful: Secret exists and was NOT burned by preview scan.");
+
+    // Bob reads and burns
+    const burnRes = await makeRequest('POST', `/api/v1/secret/${secretId}/burn`);
+    if (burnRes.status !== 200 || !burnRes.body.data.ciphertext) {
+      throw new Error("Burn request failed: " + JSON.stringify(burnRes));
+    }
+    console.log("5. Bob executed burn request. Payload retrieved from server.");
+
+    // Bob decrypts locally
+    const decryptedText = decrypt(burnRes.body.data.ciphertext, burnRes.body.data.iv, key);
+    console.log(`6. Bob decrypted secret locally: "${decryptedText}"`);
+    if (decryptedText !== originalPlaintext) {
+      throw new Error("Decrypted text does NOT match original!");
+    }
+    console.log("   ✅ MATCH CONFIRMED!");
+
+    // ATTACKER / SECOND ATTEMPT VERIFICATION:
+    console.log("\n7. Simulating 2nd read attempt (Burn-on-Read test)...");
+    const secondBurn = await makeRequest('POST', `/api/v1/secret/${secretId}/burn`);
+    if (secondBurn.status === 404) {
+      console.log("   ✅ SUCCESS: 2nd attempt returned 404. Payload has been completely destroyed!");
+    } else {
+      throw new Error("VULNERABILITY DETECTED: Secret was accessible after 1st read!");
+    }
+
+    console.log("\n🎉 ALL TESTS PASSED: Hardened Zero-Knowledge & Burn-on-Read verified!\n");
+  } finally {
+    if (internalApp) internalApp.locals.rateLimiter.stop();
+    if (internalServer) await new Promise((resolve) => internalServer.close(resolve));
+  }
 }
 
-runVerification().catch(err => {
-  console.error("❌ Test Failed:", err);
-  process.exit(1);
-});
+if (require.main === module) {
+  runVerification().catch(err => {
+    console.error("❌ Test Failed:", err);
+    process.exit(1);
+  });
+}
+
+module.exports = { runVerification };

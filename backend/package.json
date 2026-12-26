@@ -1,10 +1,22 @@
 {
   "name": "zerotrace-vault-backend",
   "version": "1.0.0",
+  "private": true,
   "description": "Zero-Knowledge Ephemeral Secret Sharing Vault - Single View Burn-on-Read Engine",
+  "license": "MIT",
+  "author": "Atul Kumar (https://github.com/Atulkumar5772)",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/Atulkumar5772/ZeroTrace-Vault.git",
+    "directory": "backend"
+  },
+  "engines": {
+    "node": ">=20"
+  },
   "main": "src/server.js",
   "scripts": {
-    "start": "node src/server.js"
+    "start": "node src/server.js",
+    "test": "node ../tests/comprehensive_test.js"
   },
   "dependencies": {
     "cors": "^2.8.5",

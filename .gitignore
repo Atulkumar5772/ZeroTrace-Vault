@@ -1,10 +1,20 @@
 # Dependency directories
 node_modules/
+backend/node_modules/
 
 # Environment & logs
 .env
+.env.*
+!.env.example
 *.log
 npm-debug.log*
+
+# Test & coverage artifacts
+coverage/
+playwright-report/
+test-results/
+blob-report/
+.playwright/
 
 # OS Files
 .DS_Store

@@ -1,7 +1,12 @@
 node_modules
 backend/node_modules
 .git
+.github
 .env
 *.log
+coverage
+playwright-report
+test-results
 tests
+e2e
 test_verification.js

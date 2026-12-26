@@ -1,0 +1,38 @@
+name: Feature request
+description: Suggest an idea or improvement for ZeroTrace-Vault.
+title: "feat: "
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem / motivation
+      description: What problem would this solve? Who benefits?
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed solution
+      description: Describe the behavior you would like to see.
+    validations:
+      required: true
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives considered
+  - type: checkboxes
+    id: guarantees
+    attributes:
+      label: Security guarantees
+      options:
+        - label: This proposal keeps the server unable to read plaintext or decryption keys.
+          required: true
+        - label: This proposal preserves single-view burn-on-read semantics (or clearly explains any intentional change).
+          required: true
+  - type: checkboxes
+    id: contribution
+    attributes:
+      label: Contribution
+      options:
+        - label: I am willing to open a pull request for this.

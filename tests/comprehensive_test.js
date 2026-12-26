@@ -352,6 +352,180 @@ async function runComprehensiveTests() {
       const decrypted = decrypt(burnRes.body.data.ciphertext, burnRes.body.data.iv, cliKey);
       assert.strictEqual(decrypted, cliSecret);
     });
+
+    // 11. RateLimiter sliding-window semantics + bounded IP table
+    await test("RateLimiter enforces sliding window, emits headers, and bounds tracked IPs", async () => {
+      const limiter = new RateLimiter(2, 120, 2);
+      const runReq = (ip) => {
+        const headers = {};
+        let statusCode = 200;
+        let body = null;
+        let nextCalled = false;
+        const req = { ip, socket: { remoteAddress: ip } };
+        const res = {
+          setHeader: (key, value) => { headers[key] = value; },
+          status: (code) => { statusCode = code; return res; },
+          json: (payload) => { body = payload; return res; }
+        };
+        limiter.middleware()(req, res, () => { nextCalled = true; });
+        return { headers, statusCode, body, nextCalled };
+      };
+
+      try {
+        const first = runReq('198.51.100.1');
+        const second = runReq('198.51.100.1');
+        const third = runReq('198.51.100.1');
+        assert.strictEqual(first.nextCalled, true);
+        assert.strictEqual(first.headers['RateLimit-Limit'], '2');
+        assert.strictEqual(first.headers['RateLimit-Remaining'], '1');
+        assert.strictEqual(second.nextCalled, true);
+        assert.strictEqual(second.headers['RateLimit-Remaining'], '0');
+        assert.strictEqual(third.statusCode, 429);
+        assert.strictEqual(third.body.error.code, 'RATE_LIMIT_EXCEEDED');
+        assert.ok(Number(third.headers['Retry-After']) >= 1);
+
+        // Bounded IP table: only maxTrackedIps buckets are retained
+        runReq('198.51.100.2');
+        runReq('198.51.100.3');
+        assert.ok(limiter.hits.size <= 2, `Expected <= 2 tracked IPs, got ${limiter.hits.size}`);
+
+        // Once the sliding window passes the oldest hit, the IP is allowed again
+        await new Promise((resolve) => setTimeout(resolve, 140));
+        const afterWindow = runReq('198.51.100.1');
+        assert.strictEqual(afterWindow.nextCalled, true);
+      } finally {
+        limiter.stop();
+      }
+    });
+
+    // 12. VaultStore TTL eviction & payload validation edge cases
+    await test("VaultStore evicts expired secrets and rejects malformed payload shapes", async () => {
+      const shortStore = new VaultStore({ defaultTtlMs: 40, maxSecrets: 10, maxTotalBytes: 100000 });
+      try {
+        const { ciphertext, iv } = encrypt("ephemeral-ttl");
+        assert.strictEqual(shortStore.isValidPayload(ciphertext, iv), true);
+        assert.strictEqual(shortStore.isValidPayload(null, iv), false);
+        assert.strictEqual(shortStore.isValidPayload(ciphertext, 123), false);
+        assert.strictEqual(shortStore.isValidPayload("A".repeat(700001), iv), false);
+        assert.strictEqual(shortStore.isValidPayload(ciphertext, bufferToBase64(crypto.randomBytes(8))), false);
+        assert.strictEqual(shortStore.isValidId('not-a-uuid'), false);
+
+        const id = shortStore.storeSecret({ ciphertext, iv });
+        assert.ok(shortStore.checkMetadata(id));
+        await new Promise((resolve) => setTimeout(resolve, 70));
+        assert.strictEqual(shortStore.checkMetadata(id), null);
+        assert.strictEqual(shortStore.store.size, 0);
+        assert.strictEqual(shortStore.currentBytes, 0);
+        assert.strictEqual(shortStore.burnAndRetrieve(id), null);
+
+        const id2 = shortStore.storeSecret({ ciphertext, iv });
+        const burned = shortStore.burnAndRetrieve(id2);
+        assert.ok(burned.ciphertext);
+        assert.strictEqual(shortStore.burnAndRetrieve(id2), null);
+
+        const id3 = shortStore.storeSecret({ ciphertext, iv });
+        shortStore.sweepExpired(); // Not yet expired
+        assert.ok(shortStore.checkMetadata(id3));
+        shortStore.purgeAll();
+        assert.strictEqual(shortStore.store.size, 0);
+        assert.throws(
+          () => shortStore.storeSecret({ ciphertext: "bad", iv }),
+          (err) => err.code === 'INVALID_FORMAT'
+        );
+      } finally {
+        shortStore.stop();
+      }
+    });
+
+    // 13. Explicit ALLOWED_ORIGINS allowlist
+    await test("ALLOWED_ORIGINS allowlist permits listed origins and rejects others", async () => {
+      const previous = process.env.ALLOWED_ORIGINS;
+      process.env.ALLOWED_ORIGINS = 'https://allowed.example, https://second.example';
+      let allowApp = null;
+      let allowServer = null;
+      try {
+        allowApp = createApp({
+          trustProxy: false,
+          forceHttps: false,
+          rateLimiter: new RateLimiter(10, 60 * 1000)
+        });
+        allowServer = await new Promise((resolve) => {
+          const s = allowApp.listen(0, '127.0.0.1', () => resolve(s));
+        });
+        const allowPort = allowServer.address().port;
+
+        const allowedRes = await makeJsonRequest(allowPort, 'GET', '/api/v1/health', null, {
+          Origin: 'https://allowed.example'
+        });
+        assert.strictEqual(allowedRes.status, 200);
+        assert.strictEqual(allowedRes.headers['access-control-allow-origin'], 'https://allowed.example');
+
+        const deniedRes = await makeJsonRequest(allowPort, 'GET', '/api/v1/health', null, {
+          Origin: 'https://evil.example'
+        });
+        assert.strictEqual(deniedRes.status, 200);
+        assert.strictEqual(deniedRes.headers['access-control-allow-origin'], undefined);
+      } finally {
+        if (previous === undefined) delete process.env.ALLOWED_ORIGINS;
+        else process.env.ALLOWED_ORIGINS = previous;
+        if (allowApp) allowApp.locals.rateLimiter.stop();
+        if (allowServer) await new Promise((resolve) => allowServer.close(resolve));
+      }
+    });
+
+    // 14. HTTPS header mode + trusted proxy per-client IP buckets
+    await test("forceHttps emits HSTS/upgrade-insecure-requests and trustProxy separates client IPs", async () => {
+      const httpsApp = createApp({
+        trustProxy: true,
+        forceHttps: true,
+        rateLimiter: new RateLimiter(2, 60 * 1000)
+      });
+      const httpsServer = await new Promise((resolve) => {
+        const s = httpsApp.listen(0, '127.0.0.1', () => resolve(s));
+      });
+      const httpsPort = httpsServer.address().port;
+
+      try {
+        assert.strictEqual(httpsApp.get('trust proxy'), 1);
+        const homeRes = await makeRawRequest(httpsPort, 'GET', '/');
+        assert.strictEqual(homeRes.status, 200);
+        assert.ok((homeRes.headers['strict-transport-security'] || '').includes('max-age=31536000'));
+        assert.ok((homeRes.headers['content-security-policy'] || '').includes('upgrade-insecure-requests'));
+
+        const { ciphertext, iv } = encrypt("proxy-test");
+        const create = (xff) => makeJsonRequest(httpsPort, 'POST', '/api/v1/secret/create', { ciphertext, iv }, {
+          'X-Forwarded-For': xff
+        });
+        const a1 = await create('203.0.113.7');
+        const b1 = await create('203.0.113.8');
+        const a2 = await create('203.0.113.7');
+        const a3 = await create('203.0.113.7');
+        assert.strictEqual(a1.status, 201);
+        assert.strictEqual(b1.status, 201);
+        assert.strictEqual(a2.status, 201);
+        assert.strictEqual(a3.status, 429);
+      } finally {
+        httpsApp.locals.rateLimiter.stop();
+        await new Promise((resolve) => httpsServer.close(resolve));
+      }
+    });
+
+    // 15. SPA fallback routes vs unknown-path 404
+    await test("SPA fallback serves / and /v/:id with no-store, unknown paths return 404 JSON", async () => {
+      const home = await makeRawRequest(port, 'GET', '/');
+      assert.strictEqual(home.status, 200);
+      assert.ok(home.raw.includes('ZeroTrace-Vault'));
+      assert.ok((home.headers['cache-control'] || '').includes('no-store'));
+
+      const view = await makeRawRequest(port, 'GET', '/v/c0ed7d19-1111-4222-8333-444455556666');
+      assert.strictEqual(view.status, 200);
+      assert.ok(view.raw.includes('ZeroTrace-Vault'));
+      assert.ok((view.headers['cache-control'] || '').includes('no-store'));
+
+      const missing = await makeJsonRequest(port, 'GET', '/definitely-not-a-route');
+      assert.strictEqual(missing.status, 404);
+      assert.strictEqual(missing.body.error.code, 'NOT_FOUND');
+    });
   } finally {
     mainApp.locals.rateLimiter.stop();
     vaultStore.stop();
@@ -363,10 +537,18 @@ async function runComprehensiveTests() {
   console.log(`🏁 TEST SUITE COMPLETED: ${passed}/${total} PASSED (${summaryLabel})`);
   console.log("============================================================\n");
 
-  if (passed !== total) process.exit(1);
+  return { passed, total };
 }
 
-runComprehensiveTests().catch(err => {
-  console.error("Test runner crashed:", err);
-  process.exit(1);
-});
+if (require.main === module) {
+  runComprehensiveTests()
+    .then(({ passed, total }) => {
+      if (passed !== total) process.exit(1);
+    })
+    .catch(err => {
+      console.error("Test runner crashed:", err);
+      process.exit(1);
+    });
+}
+
+module.exports = { runComprehensiveTests };

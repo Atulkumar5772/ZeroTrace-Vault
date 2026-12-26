@@ -111,7 +111,7 @@ function postSecret(target, payload, callback) {
     let body = '';
     res.on('data', chunk => { body += chunk; });
     res.on('end', () => {
-      let parsed = null;
+      let parsed;
       try {
         parsed = JSON.parse(body);
       } catch (e) {

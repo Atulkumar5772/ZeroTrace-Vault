@@ -1,0 +1,65 @@
+name: Bug report
+description: Report a reproducible bug or regression (not a security vulnerability).
+title: "bug: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting! ⚠️ **Do not report security vulnerabilities here** — email the maintainer privately as described in [SECURITY.md](https://github.com/Atulkumar5772/ZeroTrace-Vault/blob/main/SECURITY.md).
+  - type: textarea
+    id: what-happened
+    attributes:
+      label: What happened?
+      description: A clear description of the bug and what you expected instead.
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      placeholder: |
+        1. Run `npm start`
+        2. Open http://localhost:3000
+        3. ...
+    validations:
+      required: true
+  - type: dropdown
+    id: area
+    attributes:
+      label: Area
+      options:
+        - Backend API (create / meta / burn / health)
+        - Frontend UI / WebCrypto
+        - CLI
+        - Docker / deployment
+        - Tests / CI
+        - Documentation
+        - Other
+    validations:
+      required: true
+  - type: input
+    id: node-version
+    attributes:
+      label: Node.js version
+      placeholder: "20.x"
+  - type: input
+    id: browser
+    attributes:
+      label: Browser / OS (if UI related)
+      placeholder: "Chrome 130 on Windows 11"
+  - type: textarea
+    id: logs
+    attributes:
+      label: Relevant logs or screenshots
+      description: Remove any real secrets, keys, or share links before pasting.
+      render: shell
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: Checklist
+      options:
+        - label: I searched existing issues and this is not a duplicate.
+          required: true
+        - label: This report does not contain a security vulnerability or real secrets.
+          required: true

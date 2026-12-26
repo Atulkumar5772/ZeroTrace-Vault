@@ -1,0 +1,151 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  lint-and-test:
+    name: Lint · unit & crypto tests · coverage
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 20
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+
+      - name: Install dependencies
+        run: |
+          npm ci
+          npm --prefix backend ci
+
+      - name: Lint (ESLint)
+        run: npm run lint
+
+      - name: Unit, crypto, adversarial tests + coverage thresholds
+        run: npm run test:coverage
+
+  e2e:
+    name: Playwright E2E · real browser burn lifecycle
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 20
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+
+      - name: Install dependencies
+        run: |
+          npm ci
+          npm --prefix backend ci
+
+      - name: Install Playwright Chromium
+        run: npx playwright install --with-deps chromium
+
+      - name: Run Playwright E2E tests
+        run: npm run test:e2e
+
+      - name: Upload Playwright report on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: playwright-report
+          path: playwright-report/
+          retention-days: 7
+
+  docker-smoke:
+    name: Docker build · hardened runtime smoke test
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 20 (for HTTP smoke assertions)
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+
+      - name: Build production image
+        run: docker build -t zerotrace-vault:ci .
+
+      - name: Run read-only non-root container and smoke-test
+        run: |
+          set -euo pipefail
+          docker run -d --name ztv-ci --read-only \
+            --security-opt no-new-privileges:true \
+            -e NODE_ENV=production -e FORCE_HTTPS=false -e TRUST_PROXY=false \
+            -p 3000:3000 zerotrace-vault:ci
+          trap 'docker logs ztv-ci || true; docker rm -f ztv-ci || true' EXIT
+
+          for i in $(seq 1 30); do
+            if curl -fsS http://127.0.0.1:3000/api/v1/health >/dev/null; then
+              break
+            fi
+            sleep 1
+          done
+
+          node - <<'NODE'
+          const assert = require('assert');
+          const crypto = require('crypto');
+          const base = 'http://127.0.0.1:3000';
+          const b64u = (buf) => buf.toString('base64url');
+
+          (async () => {
+            const health = await fetch(`${base}/api/v1/health`);
+            assert.strictEqual(health.status, 200);
+            const healthBody = await health.json();
+            assert.strictEqual(healthBody.data.status, 'HEALTHY');
+            assert.strictEqual(healthBody.data.activeSecretsCount, undefined);
+
+            const home = await fetch(`${base}/`);
+            assert.strictEqual(home.status, 200);
+            const csp = home.headers.get('content-security-policy') || '';
+            assert.ok(csp.includes("default-src 'self'"), 'missing strict default-src');
+            assert.ok(!csp.includes('unsafe-inline'), 'CSP must not allow unsafe-inline');
+            assert.strictEqual(home.headers.get('x-powered-by'), null);
+
+            const ciphertext = b64u(crypto.randomBytes(48));
+            const iv = b64u(crypto.randomBytes(12));
+            const created = await fetch(`${base}/api/v1/secret/create`, {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ ciphertext, iv })
+            });
+            assert.strictEqual(created.status, 201);
+            const { data } = await created.json();
+
+            const burn1 = await fetch(`${base}/api/v1/secret/${data.id}/burn`, { method: 'POST' });
+            assert.strictEqual(burn1.status, 200);
+            const burn2 = await fetch(`${base}/api/v1/secret/${data.id}/burn`, { method: 'POST' });
+            assert.strictEqual(burn2.status, 404);
+
+            console.log('Docker runtime smoke test passed (health, CSP, create, burn, replay 404)');
+          })().catch((err) => {
+            console.error(err);
+            process.exit(1);
+          });
+          NODE
+
+          uid=$(docker exec ztv-ci id -u)
+          if [ "$uid" = "0" ]; then
+            echo "Container must not run as root"
+            exit 1
+          fi
+          echo "Container running as non-root uid: $uid"

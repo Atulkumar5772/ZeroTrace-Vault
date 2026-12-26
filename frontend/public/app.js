@@ -162,6 +162,14 @@ document.addEventListener("DOMContentLoaded", async () => {
     });
   }
 
+  // If only the #fragment changes while already on /v/:id (e.g. the user pastes a
+  // corrected key into the address bar), reload so the new key is validated and scrubbed.
+  window.addEventListener("hashchange", () => {
+    if (window.location.pathname.startsWith("/v/")) {
+      window.location.reload();
+    }
+  });
+
   // Route Handling: /v/:id#<key>
   const pathname = window.location.pathname;
   const isViewRoute = pathname.startsWith("/v/");
